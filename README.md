@@ -2,8 +2,6 @@
 
 识别 GitHub Actions 托管 runner 未分配或失联导致的 CI 基础设施失败，并在源 workflow 结束后自动重跑失败的 job；`merge_group` 失败时通过 GitHub App token 重新加入合并队列。
 
-用法类似 `ncipollo/release-action@v1`：
-
 ```yaml
 - uses: OlivOS-Team/ci-retry@v1
 ```
