@@ -715,6 +715,11 @@ def execute_plan(api, repo, plan, enqueue_token='', dry_run=False):
         raise
 
 
+def _run_url(repo, run_id):
+    server_url = (os.environ.get('GITHUB_SERVER_URL') or 'https://github.com').rstrip('/')
+    return '%s/%s/actions/runs/%s' % (server_url, repo, run_id)
+
+
 def execute_guardian(api, repo, run_id, max_attempts, enqueue_token='',
                      job_include_pattern=DEFAULT_JOB_INCLUDE_PATTERN,
                      job_exclude_pattern=DEFAULT_JOB_EXCLUDE_PATTERN,
@@ -734,7 +739,11 @@ def execute_guardian(api, repo, run_id, max_attempts, enqueue_token='',
     lines = [
         '### Runner 基础设施故障自动重试',
         '',
-        '- 源 run：`%s`（attempt %s）' % (run_id, plan.get('run_attempt')),
+        '- 源 run：[`%s`](%s)（attempt %s）' % (
+            run_id,
+            _run_url(repo, run_id),
+            plan.get('run_attempt'),
+        ),
     ]
     if result.get('performed'):
         lines.append('- 动作：已触发重试（%s）' % result.get('method'))

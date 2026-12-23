@@ -1087,6 +1087,23 @@ def test_execute_guardian_writes_outputs(monkeypatch, tmp_path):
     assert 'reason=' in outputs
 
 
+def test_execute_guardian_links_source_run_in_summary(monkeypatch, tmp_path):
+    summary_path = tmp_path / 'summary.md'
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary_path))
+    monkeypatch.setenv('GITHUB_SERVER_URL', 'https://github.example')
+    monkeypatch.delenv('GITHUB_OUTPUT', raising=False)
+    job = _job(1, 'Build Android')
+    api = FakeAPI(
+        run=_run(),
+        jobs=[job],
+        annotations={1: _acquisition_annotations()},
+        refs={'heads/main': {'object': {'sha': 'abc123'}}},
+    )
+    runner_retry_guard.execute_guardian(api, 'example/repo', 100, 10)
+    summary = summary_path.read_text(encoding='utf-8')
+    assert '[`100`](https://github.example/example/repo/actions/runs/100)' in summary
+
+
 def test_normalize_retryable_events_and_parse_bool():
     assert runner_retry_guard.normalize_retryable_events('push, pull_request') == ('push', 'pull_request')
     assert runner_retry_guard.normalize_retryable_events('') == runner_retry_guard.RETRYABLE_EVENTS
