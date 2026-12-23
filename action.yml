@@ -78,6 +78,7 @@ runs:
         CI_RETRY_RETRYABLE_EVENTS: ${{ inputs.retryable-events }}
         CI_RETRY_ENQUEUE_TOKEN: ${{ steps.app-token.outputs.token }}
         CI_RETRY_DRY_RUN: ${{ inputs.dry-run }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         case "$CI_RETRY_MODE" in
@@ -91,4 +92,4 @@ runs:
         else
           PYTHON=python
         fi
-        "$PYTHON" "${{ github.action_path }}/scripts/runner_retry_guard.py" "$CI_RETRY_MODE"
+        "$PYTHON" "$ACTION_PATH/scripts/runner_retry_guard.py" "$CI_RETRY_MODE"

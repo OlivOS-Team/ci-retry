@@ -75,7 +75,7 @@ with:
     job-exclude-pattern: '^all-.*-success$'
 ```
 
-观察模式默认读取当前 run（`github.run_id`）；可通过 `source-run-id` / `run-attempt` 覆盖 CLI 参数。
+观察模式默认读取当前 run（`github.run_id`）；execute 模式需要提供 `source-run-id`（`workflow_run` 模板中为 `github.event.workflow_run.id`）。
 
 ## 输入
 
