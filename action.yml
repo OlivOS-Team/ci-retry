@@ -1,5 +1,5 @@
 name: CI Retry
-description: 识别托管 runner 未分配或失联导致的 CI 失败，并自动重跑失败 job 或重新加入合并队列。
+description: 识别托管 runner 未分配或失联、Artifact 创建超时导致的 CI 失败，并自动重跑失败 job 或重新加入合并队列。
 inputs:
   mode:
     description: execute（在 workflow_run 完成后判断并触发重试）或 observe（只输出判断结果）。

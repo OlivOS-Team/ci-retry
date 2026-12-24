@@ -17,6 +17,15 @@ RUNNER_LOST_MESSAGE = (
     'The hosted runner lost communication with the server. Anything in your workflow that terminates the runner '
     'process, starves it for CPU/Memory, or blocks its network access can cause this error.'
 )
+ARTIFACT_UPLOAD_TIMEOUT_MESSAGE = (
+    'Failed to CreateArtifact: Unable to make request: ETIMEDOUT\n'
+    'If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints: '
+    'https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/'
+    'about-self-hosted-runners#communication-between-self-hosted-runners-and-github'
+)
+ARTIFACT_MISSING_FILES_MESSAGE = (
+    'No files were found with the provided path: ./OlivOS-PKG. No artifacts will be uploaded.'
+)
 
 
 def _job(job_id, name, status='completed', conclusion='cancelled', runner_id=0, runner_name='', steps=None):
@@ -240,6 +249,77 @@ def test_mixed_acquisition_and_lost_communication_are_retryable():
     assert decision['retryable'] is True
     assert [entry['id'] for entry in decision['candidates']] == [158779159885, 158779159811]
     assert decision['blockers'] == []
+
+
+def _artifact_upload_job(job_id=159599990821):
+    return _job(
+        job_id,
+        'build-linux-publish (OlivOS-Linux64-arm64-cpy-3-11-release, true, ubuntu-24.04-arm, 3.11, arm64, ... / build',
+        conclusion='failure',
+        runner_id=1000034430,
+        runner_name='GitHub Actions 1000034430',
+        steps=[{'name': 'Build by pyinstaller (Release)'}, {'name': 'Upload Artifact'}],
+    )
+
+
+def test_artifact_upload_timeout_is_retryable():
+    job = _artifact_upload_job()
+    annotations = [_annotation(ARTIFACT_UPLOAD_TIMEOUT_MESSAGE)]
+    assert runner_retry_guard.classify_failed_job(job, annotations) == 'artifact_upload_timeout'
+    decision = runner_retry_guard.build_decision(
+        [job],
+        lambda _job: annotations,
+        '^build-(windows|linux|macos).* / build$',
+        '',
+    )
+    assert decision['retryable'] is True
+    assert [entry['id'] for entry in decision['candidates']] == [159599990821]
+    assert decision['blockers'] == []
+
+
+def test_plan_retry_reruns_single_artifact_upload_timeout_job():
+    job = _artifact_upload_job()
+    api = FakeAPI(
+        run=_run(event='pull_request', head_branch='chore/version-slogan-suzheng-xieyi'),
+        jobs=[job],
+        annotations={159599990821: [_annotation(ARTIFACT_UPLOAD_TIMEOUT_MESSAGE)]},
+        pulls=[{'number': 332, 'state': 'open', 'head': {'sha': 'abc123'}}],
+    )
+    plan = runner_retry_guard.plan_retry(
+        api,
+        'example/repo',
+        51626254876,
+        10,
+        job_include_pattern='^build-(windows|linux|macos).* / build$',
+    )
+    assert plan['should_retry'] is True
+    assert plan['action'] == 'rerun'
+    result = runner_retry_guard.execute_plan(api, 'example/repo', plan)
+    assert result['performed'] is True
+    assert result['method'] == 'job'
+    assert ('rerun_job', 'example/repo', 159599990821) in api.calls
+
+
+def test_missing_artifact_files_error_blocks_retry():
+    job = _artifact_upload_job(job_id=7)
+    annotations = [_annotation(ARTIFACT_MISSING_FILES_MESSAGE, 'error')]
+    assert runner_retry_guard.classify_failed_job(job, annotations) == 'failure'
+    decision = runner_retry_guard.build_decision(
+        [job],
+        lambda _job: annotations,
+        '^build-.* / build$',
+        '',
+    )
+    assert decision['retryable'] is False
+    assert decision['candidates'] == []
+    assert decision['blockers'][0]['kind'] == 'failure'
+
+
+def test_non_timeout_artifact_create_error_blocks_retry():
+    job = _artifact_upload_job(job_id=8)
+    annotations = [_annotation(
+        'Failed to CreateArtifact: Received non-retryable error: Failed request: (403) Forbidden')]
+    assert runner_retry_guard.classify_failed_job(job, annotations) == 'failure'
 
 
 def test_real_failure_blocks_retry_when_lost_communication_also_exists():

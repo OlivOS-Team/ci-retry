@@ -1,4 +1,4 @@
-'''识别因托管 runner 未分配或失联导致的 CI 基础设施故障，并在独立 guardian 中触发重试。'''
+'''识别因托管 runner 未分配、失联或 Artifact 创建超时导致的 CI 基础设施故障，并在独立 guardian 中触发重试。'''
 
 import argparse
 import json
@@ -16,6 +16,8 @@ RUNNER_LOST_COMMUNICATION_MARKER = 'the hosted runner lost communication with th
 CONCURRENCY_CANCEL_MARKER = 'canceling since a higher priority waiting request'
 MANUAL_CANCEL_MARKER = 'the run was canceled by'
 TIMEOUT_CANCEL_MARKER = 'has exceeded the maximum execution time'
+ARTIFACT_CREATE_FAILURE_MARKER = 'failed to createartifact'
+ARTIFACT_CREATE_TIMEOUT_MARKERS = ('unable to make request', 'etimedout')
 RETRYABLE_EVENTS = ('push', 'pull_request', 'merge_group')
 RETRYABLE_RUN_CONCLUSIONS = ('failure', 'cancelled')
 DEFAULT_MAX_ATTEMPTS = 10
@@ -70,6 +72,7 @@ ENQUEUE_PULL_REQUEST_MUTATION = '''mutation($pullRequestId: ID!, $expectedHeadOi
 KIND_LABELS = {
     'acquisition_cancel': 'runner 未分配取消',
     'runner_lost_communication': 'runner 失联',
+    'artifact_upload_timeout': 'Artifact 创建超时',
     'concurrency_cancel': '并发取消',
     'manual_cancel': '手动取消',
     'timeout': '执行超时',
@@ -77,7 +80,7 @@ KIND_LABELS = {
     'cancelled_other': '其他取消',
     'pending': '尚未完成',
 }
-RETRYABLE_INFRA_KINDS = ('acquisition_cancel', 'runner_lost_communication')
+RETRYABLE_INFRA_KINDS = ('acquisition_cancel', 'runner_lost_communication', 'artifact_upload_timeout')
 
 
 class GitHubApiError(Exception):
@@ -305,12 +308,24 @@ def matches_acquisition_failure(job, normalized_messages):
     )
 
 
+def matches_artifact_upload_timeout(job, normalized_messages):
+    if job.get('conclusion') != 'failure':
+        return False
+    return any(
+        ARTIFACT_CREATE_FAILURE_MARKER in message
+        and any(marker in message for marker in ARTIFACT_CREATE_TIMEOUT_MARKERS)
+        for message in normalized_messages
+    )
+
+
 def classify_failed_job(job, annotations):
     messages = _annotation_messages(annotations)
     if matches_acquisition_failure(job, messages):
         return 'acquisition_cancel'
     if any(RUNNER_LOST_COMMUNICATION_MARKER in message for message in messages):
         return 'runner_lost_communication'
+    if matches_artifact_upload_timeout(job, messages):
+        return 'artifact_upload_timeout'
     if any(CONCURRENCY_CANCEL_MARKER in message for message in messages):
         return 'concurrency_cancel'
     if any(MANUAL_CANCEL_MARKER in message for message in messages):
@@ -366,10 +381,10 @@ def build_decision(jobs, annotations_provider,
         reason = '存在尚未完成的匹配 job，暂不能判断'
     elif blockers:
         retryable = False
-        reason = '存在非 runner 未分配取消或 runner 失联的失败或取消 job'
+        reason = '存在非 runner 未分配取消、runner 失联或 Artifact 创建超时的失败或取消 job'
     elif candidates:
         retryable = True
-        reason = '所有失败/取消的匹配 job 均为 runner 未分配取消或 runner 失联'
+        reason = '所有失败/取消的匹配 job 均为 runner 未分配取消、runner 失联或 Artifact 创建超时'
     else:
         retryable = False
         reason = '没有失败或取消的匹配 job'
@@ -684,7 +699,7 @@ def execute_plan(api, repo, plan, enqueue_token='', dry_run=False):
             'performed': False,
             'dry_run': True,
             'method': 'job' if len(candidates) == 1 else 'failed_jobs',
-            'reason': 'dry-run：将重试 runner 未分配取消或失联的 job 及其依赖',
+            'reason': 'dry-run：将重试基础设施瞬态故障的 job 及其依赖',
             'candidates': candidates,
         }
     try:
@@ -695,14 +710,14 @@ def execute_plan(api, repo, plan, enqueue_token='', dry_run=False):
                 'performed': True,
                 'method': 'job',
                 'job_id': job_id,
-                'reason': '通过 job rerun 重试 runner 未分配取消或失联的 job 及其依赖',
+                'reason': '通过 job rerun 重试基础设施瞬态故障的 job 及其依赖',
                 'candidates': candidates,
             }
         api.rerun_failed_jobs(repo, plan['run_id'])
         return {
             'performed': True,
             'method': 'failed_jobs',
-            'reason': '通过 rerun-failed-jobs 重试全部失败/取消 job 及其依赖',
+            'reason': '通过 rerun-failed-jobs 重试基础设施瞬态故障的 job 及其依赖',
             'candidates': candidates,
         }
     except GitHubApiError as exc:

@@ -1,6 +1,6 @@
 # ci-retry
 
-识别 GitHub Actions 托管 runner 未分配或失联导致的 CI 基础设施失败，并在源 workflow 结束后自动重跑失败的 job；`merge_group` 失败时通过 GitHub App token 重新加入合并队列。
+识别 GitHub Actions 托管 runner 未分配、失联以及 Artifact 创建请求超时导致的 CI 基础设施失败，并在源 workflow 结束后自动重跑失败的 job；`merge_group` 失败时通过 GitHub App token 重新加入合并队列。
 
 ```yaml
 - uses: OlivOS-Team/ci-retry@v1
@@ -8,8 +8,8 @@
 
 ## 能力
 
-- 只重试 `runner 未分配取消`（`The job was not acquired by Runner of type hosted ... after multiple attempts`）和 `hosted runner 失联`，不重试真实失败、超时、手动取消、并发取消或包含 `pending` job 的运行。
-- 源 run 失败（`failure`）或被取消（`cancelled`）时都会检查，因此没有聚合门控 job 的工作流也能识别 runner 未分配取消。
+- 只重试 `runner 未分配取消`（`The job was not acquired by Runner of type hosted ... after multiple attempts`）、`hosted runner 失联` 和 `Artifact 创建请求超时`（annotation 同时包含 `Failed to CreateArtifact` 与 `Unable to make request` / `ETIMEDOUT`；未找到归档文件、配额或权限等非瞬态错误不匹配），不重试真实失败、超时、手动取消、并发取消或包含 `pending` job 的运行。
+- 源 run 失败（`failure`）或被取消（`cancelled`）时都会检查，因此没有聚合门控 job 的工作流也能识别可重试的基础设施失败。
 - 校验提交新鲜度：`pull_request` 的 head 未更新且 PR 仍打开，`push` 的分支或标签仍指向同一个提交（支持附解标签）。
 - 单个候选 job 调用 `rerun job`，多个候选调用 `rerun-failed-jobs`（同时重跑依赖它们的下游 job）。
 - 默认最多尝试 10 次（按源 run 的 `run_attempt` 计算）。
