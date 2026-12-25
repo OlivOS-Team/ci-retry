@@ -760,17 +760,19 @@ def execute_guardian(api, repo, run_id, max_attempts, enqueue_token='',
                      job_include_pattern=DEFAULT_JOB_INCLUDE_PATTERN,
                      job_exclude_pattern=DEFAULT_JOB_EXCLUDE_PATTERN,
                      retryable_events=RETRYABLE_EVENTS,
-                     dry_run=False):
-    plan = plan_retry(
-        api,
-        repo,
-        run_id,
-        max_attempts,
-        enqueue_token,
-        job_include_pattern=job_include_pattern,
-        job_exclude_pattern=job_exclude_pattern,
-        retryable_events=retryable_events,
-    )
+                     dry_run=False,
+                     plan=None):
+    if plan is None:
+        plan = plan_retry(
+            api,
+            repo,
+            run_id,
+            max_attempts,
+            enqueue_token,
+            job_include_pattern=job_include_pattern,
+            job_exclude_pattern=job_exclude_pattern,
+            retryable_events=retryable_events,
+        )
     result = execute_plan(api, repo, plan, enqueue_token, dry_run=dry_run)
     lines = [
         '### Runner 基础设施故障自动重试',
@@ -828,19 +830,19 @@ def load_github_event(path=None):
     return event if isinstance(event, dict) else {}
 
 
-def find_merge_group_failed_run(api, repo, event):
+def find_merge_group_failed_runs(api, repo, event):
     merge_group = event.get('merge_group') if isinstance(event, dict) else None
     if not isinstance(merge_group, dict):
-        return None, 'merge_group 事件缺少 merge_group 对象'
+        return [], 'merge_group 事件缺少 merge_group 对象'
     head_sha = str(merge_group.get('head_sha') or '')
     head_ref = str(merge_group.get('head_ref') or '')
     head_ref_name = head_ref[len('refs/heads/'):] if head_ref.startswith('refs/heads/') else head_ref
     if not head_sha or parse_merge_group_pr_number(head_ref_name) is None:
-        return None, 'merge_group 事件缺少可用的 head_sha 或 head_ref'
+        return [], 'merge_group 事件缺少可用的 head_sha 或 head_ref'
     try:
         runs = api.get_runs_for_head_sha(repo, head_sha)
     except GitHubApiError as exc:
-        return None, '读取 merge group 源 run 失败：%s' % exc
+        return [], '读取 merge group 源 run 失败：%s' % exc
     candidates = [
         run for run in runs or []
         if run.get('event') == 'merge_group'
@@ -848,9 +850,9 @@ def find_merge_group_failed_run(api, repo, event):
         and (not head_ref_name or run.get('head_branch') == head_ref_name)
     ]
     if not candidates:
-        return None, '未找到失败的 merge_group 源 run（head_sha=%s）' % head_sha
+        return [], '未找到失败的 merge_group 源 run（head_sha=%s）' % head_sha
     candidates.sort(key=lambda run: str(run.get('created_at') or ''), reverse=True)
-    return candidates[0], ''
+    return candidates, ''
 
 
 def run_merge_queue_removed(api, repo, event, max_attempts,
@@ -863,21 +865,43 @@ def run_merge_queue_removed(api, repo, event, max_attempts,
         return {'skipped': True, 'reason': '事件不是 merge_group destroyed（action=%s）' % event.get('action')}
     if event.get('reason') == 'merged':
         return {'skipped': True, 'reason': '合并组 reason 为 merged，无需重新入队'}
-    run, skip_reason = find_merge_group_failed_run(api, repo, event)
-    if run is None:
+    candidates, skip_reason = find_merge_group_failed_runs(api, repo, event)
+    if not candidates:
         return {'skipped': True, 'reason': skip_reason}
+    selected_run = None
+    selected_plan = None
+    fallback = None
+    for run in candidates:
+        plan = plan_retry(
+            api,
+            repo,
+            run.get('id'),
+            max_attempts,
+            enqueue_token,
+            job_include_pattern=job_include_pattern,
+            job_exclude_pattern=job_exclude_pattern,
+            retryable_events=('merge_group',),
+        )
+        if fallback is None:
+            fallback = (run, plan)
+        if plan.get('should_retry') or (plan.get('decision') or {}).get('entries'):
+            selected_run, selected_plan = run, plan
+            break
+    if selected_run is None:
+        selected_run, selected_plan = fallback
     plan, result = execute_guardian(
         api,
         repo,
-        run.get('id'),
+        selected_run.get('id'),
         max_attempts,
         enqueue_token,
         job_include_pattern=job_include_pattern,
         job_exclude_pattern=job_exclude_pattern,
         retryable_events=('merge_group',),
         dry_run=dry_run,
+        plan=selected_plan,
     )
-    return {'skipped': False, 'run_id': run.get('id'), 'plan': plan, 'result': result}
+    return {'skipped': False, 'run_id': selected_run.get('id'), 'plan': plan, 'result': result}
 
 
 def _write_merge_queue_removed_skip(reason):
