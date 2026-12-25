@@ -14,6 +14,7 @@
 - 单个候选 job 调用 `rerun job`，多个候选调用 `rerun-failed-jobs`（同时重跑依赖它们的下游 job）。
 - 默认最多尝试 10 次（按源 run 的 `run_attempt` 计算）。
 - `merge_group` 的 `failed_checks` 移出记录确认后，通过 GraphQL `enqueuePullRequest` 重新入队（可配置）。
+- 支持 `mode: merge_queue_removed`：监听 `merge_group` 的 `destroyed` 事件，在 PR 晚于源 run 完成才被移出队列时补做判定并重新入队。
 - 不写死 workflow 名或 job 名：通过正则筛选参与判断的 job，项目差异放在调用方。
 - 不要求调用方 checkout 仓库，脚本随 action 分发。
 
@@ -60,6 +61,38 @@ with:
   job-exclude-pattern: '^all-.*-success$'
 ```
 
+## 在 `merge_group destroyed` 后补判重入队
+
+`workflow_run` 只在源 run 完成时触发一次；如果合并队列在稍后才移出 PR，会错过重新入队时机。可额外监听 `merge_group` 的 `destroyed` 事件（webhook 支持该 activity type，Actions 文档与 actionlint 目前只列 `checks_requested`）并在默认分支运行：
+
+```yaml
+name: CI Retry Merge Queue
+
+on:
+  merge_group:
+    types: [destroyed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: OlivOS-Team/ci-retry@v1
+        with:
+          mode: merge_queue_removed
+          max-attempts: '10'
+          app-client-id: ${{ vars.CI_RETRY_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.CI_RETRY_APP_PRIVATE_KEY }}
+```
+
+该模式从事件的 `merge_group.head_sha` 反查失败的 merge_group 源 run，复用同一套失败分类与 `failed_checks` 移出校验；`reason: merged`、仍在队列中或包含真实失败的运行不会重新入队。
+
 ## 门控 job 内观察（可选）
 
 在聚合门控 job 中调用 `mode: observe` 只输出判断结果、step summary 和 outputs，不触发重试，方便在 Actions 页面提前看到「将自动重试」：
@@ -81,8 +114,8 @@ with:
 
 | 输入 | 默认值 | 说明 |
 | --- | --- | --- |
-| `mode` | `execute` | `execute` 判断并触发重试；`observe` 只输出判断结果 |
-| `source-run-id` | 空 | execute 模式必填（`workflow_run.id`）；observe 模式默认当前 run |
+| `mode` | `execute` | `execute` 判断并触发重试；`observe` 只输出判断结果；`merge_queue_removed` 在 `merge_group destroyed` 事件后补判并重新入队 |
+| `source-run-id` | 空 | execute 模式必填（`workflow_run.id`）；observe 模式默认当前 run；`merge_queue_removed` 模式忽略 |
 | `max-attempts` | `10` | 最大尝试次数（`run_attempt` 达到该值后不再重试） |
 | `job-include-pattern` | `.*` | 参与判断的 job 名称正则，按行分隔，任一匹配即包含 |
 | `job-exclude-pattern` | 空 | 排除的 job 名称正则，按行分隔，任一匹配即排除；优先于 include |

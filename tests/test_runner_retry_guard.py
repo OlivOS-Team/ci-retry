@@ -63,6 +63,7 @@ class FakeAPI:
         merge_queue_info=None,
         enqueue_error=None,
         enqueue_result=None,
+        head_runs=None,
     ):
         self.run = run
         self.jobs = jobs or []
@@ -75,6 +76,7 @@ class FakeAPI:
         self.merge_queue_info = merge_queue_info
         self.enqueue_error = enqueue_error
         self.enqueue_result = enqueue_result
+        self.head_runs = head_runs or []
         self.calls = []
 
     def get_run(self, repo, run_id):
@@ -118,6 +120,10 @@ class FakeAPI:
     def get_merge_queue_info(self, repo, pull_number):
         self.calls.append(('get_merge_queue_info', repo, pull_number))
         return self.merge_queue_info
+
+    def get_runs_for_head_sha(self, repo, head_sha):
+        self.calls.append(('get_runs_for_head_sha', repo, head_sha))
+        return self.head_runs
 
     def enqueue_pull_request(self, pull_request_id, expected_head_oid, token):
         self.calls.append(('enqueue_pull_request', pull_request_id, expected_head_oid, token))
@@ -594,6 +600,14 @@ def _merge_group_run(**overrides):
     return data
 
 
+def _destroyed_event(reason='dequeued', head_sha=MERGE_GROUP_SHA, head_ref='refs/heads/' + MERGE_GROUP_BRANCH):
+    return {
+        'action': 'destroyed',
+        'reason': reason,
+        'merge_group': {'head_sha': head_sha, 'head_ref': head_ref},
+    }
+
+
 @pytest.mark.parametrize(
     ('head_branch', 'expected'),
     [
@@ -632,6 +646,102 @@ def test_plan_retry_merge_group_requeues_failed_checks_cancellation():
     assert plan['pull_request']['head_oid'] == 'prhead123'
     assert plan['pull_request']['failed_checks_count'] == 1
     assert [entry['id'] for entry in plan['candidates']] == [158475391042]
+
+
+def test_merge_queue_removed_reenqueues_failed_merge_group_run():
+    job = _job(158475391042, 'test / Functional tests (macos-latest)')
+    run = _merge_group_run(id=51300708016, created_at='2026-12-23T01:00:00Z')
+    api = FakeAPI(
+        run=run,
+        jobs=[job],
+        annotations={158475391042: _acquisition_annotations()},
+        merge_queue_info=_merge_queue_info(),
+        head_runs=[run],
+    )
+    outcome = runner_retry_guard.run_merge_queue_removed(
+        api,
+        'example/repo',
+        _destroyed_event(),
+        10,
+        enqueue_token='app-token',
+    )
+    assert outcome['skipped'] is False
+    assert outcome['run_id'] == 51300708016
+    assert outcome['plan']['should_retry'] is True
+    assert outcome['plan']['action'] == 'enqueue_merge_queue'
+    assert outcome['result']['performed'] is True
+    assert ('enqueue_pull_request', 'PR_node_319', 'prhead123', 'app-token') in api.calls
+
+
+def test_merge_queue_removed_skips_merged_event():
+    api = FakeAPI()
+    outcome = runner_retry_guard.run_merge_queue_removed(
+        api,
+        'example/repo',
+        _destroyed_event(reason='merged'),
+        10,
+        enqueue_token='app-token',
+    )
+    assert outcome['skipped'] is True
+    assert 'merged' in outcome['reason']
+    assert api.calls == []
+
+
+def test_merge_queue_removed_blocks_real_failure():
+    job = _job(
+        1,
+        'test / Functional tests (windows-latest)',
+        conclusion='failure',
+        runner_id=1,
+        runner_name='runner',
+        steps=[{'name': 'Run tests'}],
+    )
+    run = _merge_group_run(id=100, created_at='2026-12-23T01:00:00Z')
+    api = FakeAPI(
+        run=run,
+        jobs=[job],
+        annotations={1: [_annotation('Test failed')]},
+        merge_queue_info=_merge_queue_info(),
+        head_runs=[run],
+    )
+    outcome = runner_retry_guard.run_merge_queue_removed(
+        api,
+        'example/repo',
+        _destroyed_event(),
+        10,
+        enqueue_token='app-token',
+    )
+    assert outcome['skipped'] is False
+    assert outcome['plan']['should_retry'] is False
+    assert outcome['result']['performed'] is False
+    assert not any(call[0] == 'enqueue_pull_request' for call in api.calls)
+
+
+def test_merge_queue_removed_skips_when_no_failed_merge_group_run():
+    api = FakeAPI(head_runs=[])
+    outcome = runner_retry_guard.run_merge_queue_removed(
+        api,
+        'example/repo',
+        _destroyed_event(),
+        10,
+        enqueue_token='app-token',
+    )
+    assert outcome['skipped'] is True
+    assert '未找到失败的 merge_group 源 run' in outcome['reason']
+
+
+def test_github_client_get_runs_for_head_sha(monkeypatch):
+    client = runner_retry_guard.GitHubClient('https://api.github.com', '')
+    captured = {}
+
+    def fake_request(method, path, payload=None, allow_not_found=False):
+        captured['method'] = method
+        captured['path'] = path
+        return 200, {'workflow_runs': [{'id': 7}]}
+
+    monkeypatch.setattr(client, '_request', fake_request)
+    assert client.get_runs_for_head_sha('example/repo', 'abc 123') == [{'id': 7}]
+    assert captured['path'] == '/repos/example/repo/actions/runs?head_sha=abc%20123&per_page=100'
 
 
 @pytest.mark.parametrize('reason', ['manual', 'merged', 'checks_timed_out', None, ''])
@@ -839,6 +949,34 @@ def test_execute_plan_merge_group_enqueues_pr_without_rerun():
     assert result['method'] == 'merge_queue_enqueue'
     assert ('enqueue_pull_request', 'PR_node_319', 'prhead123', 'app-token') in api.calls
     assert not any(call[0].startswith('rerun_') for call in api.calls)
+
+
+def test_execute_plan_tolerates_concurrent_merge_queue_enqueue():
+    class ConcurrentQueueAPI(FakeAPI):
+        def enqueue_pull_request(self, pull_request_id, expected_head_oid, token):
+            self.calls.append(('enqueue_pull_request', pull_request_id, expected_head_oid, token))
+            self.merge_queue_info = _merge_queue_info(entry={'id': 'MQE_2', 'state': 'AWAITING_CHECKS'})
+            raise runner_retry_guard.GitHubApiError(200, 'GraphQL error: Pull request is already queued')
+
+    job = _job(54, 'test / Functional tests (macos-latest)')
+    api = ConcurrentQueueAPI(
+        run=_merge_group_run(),
+        jobs=[job],
+        annotations={54: _acquisition_annotations()},
+        merge_queue_info=_merge_queue_info(),
+    )
+    plan = runner_retry_guard.plan_retry(
+        api,
+        'example/repo',
+        51300708016,
+        max_attempts=10,
+        enqueue_token='app-token',
+    )
+    result = runner_retry_guard.execute_plan(api, 'example/repo', plan, enqueue_token='app-token')
+    assert result['performed'] is True
+    assert result['method'] == 'merge_queue_enqueue'
+    assert '已在合并队列中' in result['reason']
+    assert result['merge_queue_entry']['id'] == 'MQE_2'
 
 
 def test_enqueue_pull_request_uses_graphql_mutation_and_app_token(monkeypatch):
@@ -1223,3 +1361,22 @@ def test_cli_execute_without_context_returns_failure(monkeypatch, capsys):
     _clear_ci_env(monkeypatch)
     assert runner_retry_guard.main(['execute', '--repo', '', '--run-id', '']) == 1
     assert 'Runner 未分配取消自动重试失败' in capsys.readouterr().err
+
+
+def test_cli_merge_queue_removed_skip_writes_reason(monkeypatch, tmp_path):
+    _clear_ci_env(monkeypatch)
+    summary_path = tmp_path / 'summary.md'
+    output_path = tmp_path / 'output.txt'
+    event_path = tmp_path / 'event.json'
+    event_path.write_text(
+        '{"action": "destroyed", "reason": "merged", "merge_group": {}}',
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'example/repo')
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary_path))
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output_path))
+    assert runner_retry_guard.main(['merge_queue_removed', '--event-path', str(event_path)]) == 0
+    assert 'merged' in summary_path.read_text(encoding='utf-8')
+    outputs = output_path.read_text(encoding='utf-8')
+    assert 'retryable=false' in outputs
+    assert 'action=none' in outputs

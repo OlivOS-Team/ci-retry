@@ -231,6 +231,14 @@ class GitHubClient:
         repository = data.get('repository') or {}
         return repository.get('pullRequest')
 
+    def get_runs_for_head_sha(self, repo, head_sha):
+        path = '/repos/%s/actions/runs?head_sha=%s&per_page=100' % (
+            repo,
+            urllib.parse.quote(str(head_sha), safe=''),
+        )
+        _, data = self._request('GET', path)
+        return (data or {}).get('workflow_runs') or []
+
     def enqueue_pull_request(self, pull_request_id, expected_head_oid, token):
         data = self.graphql(
             ENQUEUE_PULL_REQUEST_MUTATION,
@@ -681,11 +689,24 @@ def execute_plan(api, repo, plan, enqueue_token='', dry_run=False):
                 'candidates': candidates,
                 'pull_request': pull_request,
             }
-        entry = api.enqueue_pull_request(
-            pull_request.get('id'),
-            pull_request.get('head_oid'),
-            enqueue_token,
-        )
+        try:
+            entry = api.enqueue_pull_request(
+                pull_request.get('id'),
+                pull_request.get('head_oid'),
+                enqueue_token,
+            )
+        except GitHubApiError:
+            info = api.get_merge_queue_info(repo, pull_request.get('number'))
+            if info and info.get('mergeQueueEntry'):
+                return {
+                    'performed': True,
+                    'method': 'merge_queue_enqueue',
+                    'reason': 'PR 已在合并队列中（并发入队），视为重入队成功',
+                    'candidates': candidates,
+                    'pull_request': pull_request,
+                    'merge_queue_entry': info.get('mergeQueueEntry'),
+                }
+            raise
         return {
             'performed': True,
             'method': 'merge_queue_enqueue',
@@ -795,6 +816,77 @@ def execute_guardian(api, repo, run_id, max_attempts, enqueue_token='',
     return plan, result
 
 
+def load_github_event(path=None):
+    event_path = path or os.environ.get('GITHUB_EVENT_PATH') or ''
+    if not event_path:
+        return {}
+    try:
+        with open(event_path, 'r', encoding='utf-8') as event_file:
+            event = json.load(event_file)
+    except (OSError, ValueError):
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
+def find_merge_group_failed_run(api, repo, event):
+    merge_group = event.get('merge_group') if isinstance(event, dict) else None
+    if not isinstance(merge_group, dict):
+        return None, 'merge_group 事件缺少 merge_group 对象'
+    head_sha = str(merge_group.get('head_sha') or '')
+    head_ref = str(merge_group.get('head_ref') or '')
+    head_ref_name = head_ref[len('refs/heads/'):] if head_ref.startswith('refs/heads/') else head_ref
+    if not head_sha or parse_merge_group_pr_number(head_ref_name) is None:
+        return None, 'merge_group 事件缺少可用的 head_sha 或 head_ref'
+    try:
+        runs = api.get_runs_for_head_sha(repo, head_sha)
+    except GitHubApiError as exc:
+        return None, '读取 merge group 源 run 失败：%s' % exc
+    candidates = [
+        run for run in runs or []
+        if run.get('event') == 'merge_group'
+        and run.get('conclusion') in RETRYABLE_RUN_CONCLUSIONS
+        and (not head_ref_name or run.get('head_branch') == head_ref_name)
+    ]
+    if not candidates:
+        return None, '未找到失败的 merge_group 源 run（head_sha=%s）' % head_sha
+    candidates.sort(key=lambda run: str(run.get('created_at') or ''), reverse=True)
+    return candidates[0], ''
+
+
+def run_merge_queue_removed(api, repo, event, max_attempts,
+                            enqueue_token='',
+                            job_include_pattern=DEFAULT_JOB_INCLUDE_PATTERN,
+                            job_exclude_pattern=DEFAULT_JOB_EXCLUDE_PATTERN,
+                            dry_run=False):
+    event = event if isinstance(event, dict) else {}
+    if event.get('action') != 'destroyed':
+        return {'skipped': True, 'reason': '事件不是 merge_group destroyed（action=%s）' % event.get('action')}
+    if event.get('reason') == 'merged':
+        return {'skipped': True, 'reason': '合并组 reason 为 merged，无需重新入队'}
+    run, skip_reason = find_merge_group_failed_run(api, repo, event)
+    if run is None:
+        return {'skipped': True, 'reason': skip_reason}
+    plan, result = execute_guardian(
+        api,
+        repo,
+        run.get('id'),
+        max_attempts,
+        enqueue_token,
+        job_include_pattern=job_include_pattern,
+        job_exclude_pattern=job_exclude_pattern,
+        retryable_events=('merge_group',),
+        dry_run=dry_run,
+    )
+    return {'skipped': False, 'run_id': run.get('id'), 'plan': plan, 'result': result}
+
+
+def _write_merge_queue_removed_skip(reason):
+    summary = '\n### Merge Queue 移出后自动重入队\n\n- 动作：未执行重入队\n- 原因：%s\n' % reason
+    print(summary)
+    append_step_summary(summary)
+    _write_outputs(False, reason, 'none')
+
+
 def _add_common_arguments(parser):
     parser.add_argument('--repo', default=None)
     parser.add_argument('--token', default=None)
@@ -818,6 +910,15 @@ def main(argv=None):
     execute.add_argument('--enqueue-token', default=None)
     execute.add_argument('--retryable-events', default=None)
     execute.add_argument('--dry-run', action='store_true')
+    merge_removed = subparsers.add_parser(
+        'merge_queue_removed',
+        help='在 merge_group destroyed 事件后补判并重新入队',
+    )
+    _add_common_arguments(merge_removed)
+    merge_removed.add_argument('--event-path', default=None)
+    merge_removed.add_argument('--max-attempts', type=int, default=None)
+    merge_removed.add_argument('--enqueue-token', default=None)
+    merge_removed.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     if not args.mode:
         parser.print_help()
@@ -851,6 +952,33 @@ def main(argv=None):
             print('::warning::' + message)
             append_step_summary('\n### Runner 未分配取消判断\n\n- 判定：跳过（%s）\n' % message)
         return 0
+
+    if args.mode == 'merge_queue_removed':
+        try:
+            max_attempts = args.max_attempts or int(os.environ.get('CI_RETRY_MAX_ATTEMPTS') or DEFAULT_MAX_ATTEMPTS)
+            enqueue_token = args.enqueue_token or os.environ.get('CI_RETRY_ENQUEUE_TOKEN') or ''
+            dry_run = args.dry_run or parse_bool(os.environ.get('CI_RETRY_DRY_RUN'))
+            if not repo:
+                raise RuntimeError('缺少 GITHUB_REPOSITORY')
+            event = load_github_event(args.event_path)
+            outcome = run_merge_queue_removed(
+                api,
+                repo,
+                event,
+                max_attempts,
+                enqueue_token,
+                job_include_pattern=include_pattern,
+                job_exclude_pattern=exclude_pattern,
+                dry_run=dry_run,
+            )
+            if outcome.get('skipped'):
+                _write_merge_queue_removed_skip(outcome.get('reason') or '跳过自动重入队')
+            return 0
+        except Exception as exc:
+            message = 'Merge Queue 移出后自动重入队失败：%s' % exc
+            print(message, file=sys.stderr)
+            append_step_summary('\n### Merge Queue 移出后自动重入队\n\n- 动作：执行失败（%s）\n' % message)
+            return 1
 
     try:
         run_id = args.run_id or os.environ.get('SOURCE_RUN_ID')
